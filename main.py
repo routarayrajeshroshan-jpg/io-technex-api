@@ -6,7 +6,6 @@ from functools import lru_cache
 from typing import Any
 from uuid import UUID
 import math
-import traceback
 
 import jwt
 from jwt import PyJWKClient
@@ -35,7 +34,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 HIGH_CURRENT_LIMIT_A = float(os.getenv("HIGH_CURRENT_LIMIT_A", "100"))
 LOW_VOLTAGE_LIMIT_V = float(os.getenv("LOW_VOLTAGE_LIMIT_V", "200"))
 HIGH_VOLTAGE_LIMIT_V = float(os.getenv("HIGH_VOLTAGE_LIMIT_V", "250"))
-METER_OFFLINE_SECONDS = int(os.getenv("METER_OFFLINE_SECONDS", "1800"))
+METER_OFFLINE_SECONDS = int(os.getenv("METER_OFFLINE_SECONDS", "120"))
 
 
 # --------------------------------------------------
@@ -496,7 +495,7 @@ def admin_stats(
         with storage_lock:
             readings = list(latest_meters.values())
 
-        online_cutoff = datetime.now(timezone.utc) - timedelta(seconds=METER_OFFLINE_SECONDS)
+        online_cutoff = datetime.now(timezone.utc) - timedelta(seconds=120)
         online_keys = set()
         for reading in readings:
             key = (str(reading.get("factory_id")), int(reading.get("slave_id", 0)))
@@ -517,8 +516,7 @@ def admin_stats(
     except HTTPException:
         raise
     except Exception as error:
-        print(f"Dashboard statistics error: {type(error).__name__}: {error}")
-        traceback.print_exc()
+        print(f"Dashboard statistics error: {error}")
         raise HTTPException(
             status_code=503,
             detail="Unable to retrieve dashboard statistics",
@@ -704,8 +702,7 @@ def list_factories(
 
         return {"factories": output, "count": len(output)}
     except Exception as error:
-        print(f"List factories error: {type(error).__name__}: {error}")
-        traceback.print_exc()
+        print(f"List factories error: {error}")
         raise HTTPException(
             status_code=503,
             detail="Unable to retrieve factories. Check factories, factory_users, profiles, and Supabase Auth configuration.",
@@ -880,7 +877,7 @@ def list_admin_meters(
             readings_by_key = dict(latest_meters)
 
         now = datetime.now(timezone.utc)
-        online_cutoff = now - timedelta(seconds=METER_OFFLINE_SECONDS)
+        online_cutoff = now - timedelta(seconds=120)
         output = []
         for row in registered:
             factory_id = str(row["factory_id"])
@@ -914,8 +911,7 @@ def list_admin_meters(
     except HTTPException:
         raise
     except Exception as error:
-        print(f"List meters error: {type(error).__name__}: {error}")
-        traceback.print_exc()
+        print(f"List meters error: {error}")
         raise HTTPException(
             status_code=503,
             detail="Unable to retrieve meters. Check factory_meters and factories tables.",
@@ -1145,17 +1141,14 @@ def receive_telemetry(
 
     # Only accept telemetry for a factory and meters already registered in Supabase.
     try:
-        # Use list responses instead of maybe_single() for more predictable
-        # behavior across Supabase/PostgREST client versions.
         factory_result = (
             supabase.table("factories")
             .select("id")
             .eq("id", factory_id)
-            .limit(1)
+            .maybe_single()
             .execute()
         )
-        factory_rows = getattr(factory_result, "data", None) if factory_result is not None else None
-        if not factory_rows:
+        if not factory_result.data:
             raise HTTPException(status_code=404, detail="Factory not found")
 
         registered_result = (
@@ -1164,9 +1157,7 @@ def receive_telemetry(
             .eq("factory_id", factory_id)
             .execute()
         )
-        registered_rows = getattr(registered_result, "data", None) if registered_result is not None else None
-        if registered_rows is None:
-            raise RuntimeError("Supabase returned no response while reading factory_meters")
+        registered_rows = registered_result.data or []
         registered_ids = {int(row["slave_id"]) for row in registered_rows}
         meter_names = {
             int(row["slave_id"]): str(row.get("meter_name") or f"Meter {row['slave_id']}")
@@ -1174,9 +1165,7 @@ def receive_telemetry(
         }
     except HTTPException:
         raise
-    except Exception as error:
-        print(f"Telemetry factory/meter validation failed for factory_id={factory_id}: {type(error).__name__}: {error}")
-        traceback.print_exc()
+    except Exception:
         raise HTTPException(status_code=503, detail="Unable to validate factory meter assignments")
 
     if not registered_ids:
@@ -1228,112 +1217,6 @@ def receive_telemetry(
         "count": len(normalized_readings),
         "data_source": payload.data_source,
     }
-
-
-
-
-# --------------------------------------------------
-# CUSTOMER: FACTORIES AND REGISTERED METERS (INCLUDING OFFLINE METERS)
-# --------------------------------------------------
-@app.get("/api/v1/customer/factories")
-def get_customer_factories(
-    claims: dict[str, Any] = Depends(require_customer),
-) -> dict[str, Any]:
-    """
-    Return all factories assigned to the logged-in customer, including factories
-    and registered meters that have never sent telemetry or are currently offline.
-    """
-    user_id = str(claims.get("sub") or "")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="User ID missing from login token")
-
-    factory_ids = get_assigned_factories(user_id)
-    if not factory_ids:
-        return {"factories": [], "count": 0, "meter_count": 0}
-
-    try:
-        factories_result = (
-            supabase.table("factories")
-            .select("id, name, location, created_at")
-            .in_("id", factory_ids)
-            .order("created_at", desc=True)
-            .execute()
-        )
-        factory_rows = factories_result.data or []
-
-        meters_result = (
-            supabase.table("factory_meters")
-            .select("factory_id, slave_id, meter_name")
-            .in_("factory_id", factory_ids)
-            .order("slave_id")
-            .execute()
-        )
-        registered_meters = meters_result.data or []
-
-        with storage_lock:
-            readings_by_key = dict(latest_meters)
-
-        now = datetime.now(timezone.utc)
-        online_cutoff = now - timedelta(seconds=METER_OFFLINE_SECONDS)
-        meters_by_factory: dict[str, list[dict[str, Any]]] = {
-            str(factory_id): [] for factory_id in factory_ids
-        }
-
-        for registered in registered_meters:
-            factory_id = str(registered["factory_id"])
-            slave_id = int(registered["slave_id"])
-            reading = readings_by_key.get((factory_id, slave_id), {})
-            last_seen = reading.get("last_seen")
-            try:
-                seen_at = datetime.fromisoformat(str(last_seen).replace("Z", "+00:00"))
-                is_online = seen_at >= online_cutoff
-            except (TypeError, ValueError):
-                is_online = False
-
-            meter = {
-                "factory_id": factory_id,
-                "slave_id": slave_id,
-                "meter_name": registered.get("meter_name") or f"Meter {slave_id}",
-                "status": "online" if is_online else "offline",
-                "online": is_online,
-                "last_seen": last_seen,
-            }
-            for key, value in reading.items():
-                if key not in {"factory_id", "slave_id", "meter_name", "last_seen", "data_source"}:
-                    meter[key] = value
-            meters_by_factory.setdefault(factory_id, []).append(meter)
-
-        output = []
-        for factory in factory_rows:
-            factory_id = str(factory["id"])
-            factory_meters = meters_by_factory.get(factory_id, [])
-            output.append({
-                "id": factory_id,
-                "name": factory.get("name") or "Unnamed factory",
-                "location": factory.get("location") or "",
-                "created_at": factory.get("created_at"),
-                "meters": factory_meters,
-                "meter_count": len(factory_meters),
-                "online_meters": sum(1 for meter in factory_meters if meter["online"]),
-                "offline_meters": sum(1 for meter in factory_meters if not meter["online"]),
-                "energy_total": sum(
-                    float(meter.get("energy", meter.get("energy_kwh", 0)) or 0)
-                    for meter in factory_meters
-                    if _numeric_reading(meter, "energy", "energy_kwh", "kwh", "active_energy") is not None
-                ),
-            })
-
-        return {
-            "factories": output,
-            "count": len(output),
-            "meter_count": sum(factory["meter_count"] for factory in output),
-        }
-    except HTTPException:
-        raise
-    except Exception as error:
-        print(f"Customer factories error: {type(error).__name__}: {error}")
-        traceback.print_exc()
-        raise HTTPException(status_code=503, detail="Unable to retrieve assigned factories and registered meters")
 
 
 # --------------------------------------------------
@@ -1426,8 +1309,7 @@ def list_alarm_settings(
     except HTTPException:
         raise
     except Exception as error:
-        print(f"List alarm settings error: {type(error).__name__}: {error}")
-        traceback.print_exc()
+        print(f"List alarm settings error: {error}")
         raise HTTPException(status_code=503, detail="Unable to retrieve alarm settings. Run the alarm_settings SQL migration first.")
 
 
@@ -1436,24 +1318,55 @@ def save_alarm_settings(
     request: AlarmSettingsRequest,
     claims: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
-    """Create or update a factory-wide default or a meter-specific override."""
+    """Create or update factory defaults or a meter-specific override."""
     factory_id = validate_uuid(request.factory_id, "factory ID")
+
     if request.low_voltage_limit_v >= request.high_voltage_limit_v:
-        raise HTTPException(status_code=400, detail="Low voltage limit must be lower than high voltage limit")
+        raise HTTPException(
+            status_code=400,
+            detail="Low voltage limit must be lower than high voltage limit",
+        )
     if request.scope == "factory" and request.slave_id is not None:
-        raise HTTPException(status_code=400, detail="Factory-wide settings must not include a slave ID")
+        raise HTTPException(
+            status_code=400,
+            detail="Factory-wide settings must not include a slave ID",
+        )
     if request.scope == "meter" and request.slave_id is None:
-        raise HTTPException(status_code=400, detail="Select a meter for meter-specific settings")
+        raise HTTPException(
+            status_code=400,
+            detail="Select a meter for meter-specific settings",
+        )
+
     try:
-        factory_result = supabase.table("factories").select("id").eq("id", factory_id).maybe_single().execute()
-        if not factory_result.data:
+        # Use list responses with limit(1), rather than maybe_single(), so an
+        # empty result is consistently represented as an empty data list.
+        factory_result = (
+            supabase.table("factories")
+            .select("id")
+            .eq("id", factory_id)
+            .limit(1)
+            .execute()
+        )
+        factory_rows = getattr(factory_result, "data", None) or []
+        if not factory_rows:
             raise HTTPException(status_code=404, detail="Factory not found")
+
         if request.scope == "meter":
-            meter_result = (supabase.table("factory_meters").select("slave_id")
-                            .eq("factory_id", factory_id).eq("slave_id", request.slave_id)
-                            .maybe_single().execute())
-            if not meter_result.data:
-                raise HTTPException(status_code=404, detail="Meter is not registered to this factory")
+            meter_result = (
+                supabase.table("factory_meters")
+                .select("slave_id")
+                .eq("factory_id", factory_id)
+                .eq("slave_id", request.slave_id)
+                .limit(1)
+                .execute()
+            )
+            meter_rows = getattr(meter_result, "data", None) or []
+            if not meter_rows:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Meter is not registered to this factory",
+                )
+
         row = {
             "factory_id": factory_id,
             "slave_id": request.slave_id if request.scope == "meter" else None,
@@ -1463,31 +1376,55 @@ def save_alarm_settings(
             "meter_offline_seconds": request.meter_offline_seconds,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        query = supabase.table("alarm_settings").select("id").eq("factory_id", factory_id)
-        query = query.eq("slave_id", request.slave_id) if request.scope == "meter" else query.is_("slave_id", "null")
-        existing_result = query.maybe_single().execute()
-        if existing_result.data:
-            saved_result = supabase.table("alarm_settings").update(row).eq("id", existing_result.data["id"]).execute()
+
+        existing_query = (
+            supabase.table("alarm_settings")
+            .select("id")
+            .eq("factory_id", factory_id)
+        )
+        if request.scope == "meter":
+            existing_query = existing_query.eq("slave_id", request.slave_id)
+        else:
+            existing_query = existing_query.is_("slave_id", "null")
+
+        existing_result = existing_query.limit(1).execute()
+        existing_rows = getattr(existing_result, "data", None) or []
+
+        if existing_rows:
+            existing_id = existing_rows[0].get("id")
+            saved_result = (
+                supabase.table("alarm_settings")
+                .update(row)
+                .eq("id", existing_id)
+                .execute()
+            )
         else:
             saved_result = supabase.table("alarm_settings").insert(row).execute()
-        saved = (saved_result.data or [row])[0]
-        return {"status": "success", "message": "Alarm thresholds saved", "settings": saved}
+
+        saved_rows = getattr(saved_result, "data", None) or []
+        saved_record = saved_rows[0] if saved_rows else row
+
+        return {
+            "status": "success",
+            "message": "Alarm thresholds saved",
+            "settings": saved_record,
+        }
+
     except HTTPException:
         raise
-   except Exception as error:
-    import traceback
+    except Exception as error:
+        import traceback
 
-    print(
-        f"Save alarm settings error: "
-        f"{type(error).__name__}: {error}"
-    )
+        print(
+            "Save alarm settings error: "
+            f"{type(error).__name__}: {error}"
+        )
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=503,
+            detail=f"Alarm settings save failed: {type(error).__name__}: {error}",
+        )
 
-    traceback.print_exc()
-
-    raise HTTPException(
-        status_code=503,
-        detail=f"Alarm settings save failed: {type(error).__name__}: {error}"
-    )
 
 @app.delete("/api/v1/admin/alarm-settings")
 def delete_alarm_settings(
