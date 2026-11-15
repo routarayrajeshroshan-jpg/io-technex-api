@@ -1474,10 +1474,20 @@ def save_alarm_settings(
         return {"status": "success", "message": "Alarm thresholds saved", "settings": saved}
     except HTTPException:
         raise
-    except Exception as error:
-        print(f"Save alarm settings error: {error}")
-        raise HTTPException(status_code=503, detail="Unable to save alarm settings. Check the alarm_settings table and migration.")
+   except Exception as error:
+    import traceback
 
+    print(
+        f"Save alarm settings error: "
+        f"{type(error).__name__}: {error}"
+    )
+
+    traceback.print_exc()
+
+    raise HTTPException(
+        status_code=503,
+        detail=f"Alarm settings save failed: {type(error).__name__}: {error}"
+    )
 
 @app.delete("/api/v1/admin/alarm-settings")
 def delete_alarm_settings(
