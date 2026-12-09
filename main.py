@@ -37,7 +37,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 HIGH_CURRENT_LIMIT_A = float(os.getenv("HIGH_CURRENT_LIMIT_A", "100"))
 LOW_VOLTAGE_LIMIT_V = float(os.getenv("LOW_VOLTAGE_LIMIT_V", "200"))
 HIGH_VOLTAGE_LIMIT_V = float(os.getenv("HIGH_VOLTAGE_LIMIT_V", "250"))
-METER_OFFLINE_SECONDS = int(os.getenv("METER_OFFLINE_SECONDS", "120"))
+METER_OFFLINE_SECONDS = int(os.getenv("METER_OFFLINE_SECONDS", "5420"))
 
 
 # --------------------------------------------------
