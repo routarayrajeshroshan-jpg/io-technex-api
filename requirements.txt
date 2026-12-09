@@ -3,3 +3,4 @@ uvicorn[standard]
 PyJWT[crypto]
 supabase
 influxdb-client
+influxdb-client>=1.43,<2
