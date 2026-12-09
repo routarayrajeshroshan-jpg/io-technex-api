@@ -1698,6 +1698,165 @@ from(bucket: "{_flux_escape(INFLUXDB_BUCKET)}")
     }
 
 
+# --------------------------------------------------
+# CUSTOMER: EXACT HISTORICAL METER READINGS
+# --------------------------------------------------
+# These are the raw fields written by Node-RED Function 17.
+# No aggregateWindow, difference, sum, or other consumption calculation is used.
+RAW_METER_FIELDS = {
+    "current_raw": "A",
+    "voltage_raw": "V",
+    "energy_combined": "kWh",
+}
+
+
+@app.get("/api/v1/readings")
+def customer_exact_meter_readings(
+    days: int = 1,
+    slave_id: int | None = None,
+    parameter: str = "all",
+    claims: dict[str, Any] = Depends(require_customer),
+) -> dict[str, Any]:
+    """Return original timestamped InfluxDB values for the customer's meters."""
+    if not 1 <= days <= 90:
+        raise HTTPException(status_code=400, detail="days must be between 1 and 90")
+
+    if parameter != "all" and parameter not in RAW_METER_FIELDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"parameter must be one of: all, {', '.join(RAW_METER_FIELDS)}",
+        )
+
+    user_id = claims.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="User ID missing from login token")
+
+    factory_ids = get_assigned_factories(str(user_id))
+    if not factory_ids:
+        return {
+            "period_days": days,
+            "timezone": str(ANALYTICS_TIMEZONE),
+            "factories": [],
+            "meters": [],
+            "count": 0,
+        }
+
+    meter_map = get_factory_meter_map(factory_ids)
+    if slave_id is not None:
+        matching_factory_ids = [
+            factory_id for factory_id, meter_ids in meter_map.items()
+            if slave_id in meter_ids
+        ]
+        if not matching_factory_ids:
+            raise HTTPException(
+                status_code=404,
+                detail="Meter is not registered to your factories",
+            )
+        factory_ids = matching_factory_ids
+
+    meter_names: dict[tuple[str, int], str] = {}
+    try:
+        registry = (
+            supabase.table("factory_meters")
+            .select("factory_id, slave_id, meter_name")
+            .in_("factory_id", factory_ids)
+            .execute()
+        )
+        for row in registry.data or []:
+            meter_names[(str(row["factory_id"]), int(row["slave_id"]))] = (
+                str(row.get("meter_name") or f"Meter {row['slave_id']}")
+            )
+    except Exception as error:
+        print(f"Exact readings meter lookup failed: {error}")
+        raise HTTPException(status_code=503, detail="Unable to retrieve registered meters")
+
+    selected_fields = (
+        list(RAW_METER_FIELDS) if parameter == "all" else [parameter]
+    )
+    factory_filter = " or ".join(
+        f'r["factory_id"] == "{_flux_escape(factory_id)}"'
+        for factory_id in factory_ids
+    )
+    field_filter = " or ".join(
+        f'r["_field"] == "{_flux_escape(field_name)}"'
+        for field_name in selected_fields
+    )
+    meter_filter = ""
+    if slave_id is not None:
+        meter_filter = f'  |> filter(fn: (r) => r["slave_id"] == "{slave_id}")\\n'
+
+    flux = f"""
+from(bucket: "{_flux_escape(INFLUXDB_BUCKET)}")
+  |> range(start: -{days}d)
+  |> filter(fn: (r) => r["_measurement"] == "{_flux_escape(INFLUXDB_MEASUREMENT)}")
+  |> filter(fn: (r) => {factory_filter})
+  |> filter(fn: (r) => {field_filter})
+{meter_filter}  |> keep(columns: ["_time", "_value", "_field", "factory_id", "slave_id"])
+  |> group(columns: ["factory_id", "slave_id", "_field"])
+  |> sort(columns: ["_time"])
+  |> limit(n: 5000)
+"""
+    try:
+        tables = get_influx_client().query_api().query(flux, org=INFLUXDB_ORG)
+    except HTTPException:
+        raise
+    except Exception as error:
+        print(f"InfluxDB exact readings query failed: {type(error).__name__}: {error}")
+        raise HTTPException(status_code=503, detail="Unable to query exact meter readings")
+
+    meter_series: dict[tuple[str, int], dict[str, Any]] = {}
+    for table in tables:
+        for record in table.records:
+            values = record.values
+            factory_id_value = str(values.get("factory_id", ""))
+            try:
+                slave_id_value = int(values.get("slave_id"))
+                exact_value = float(record.get_value())
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(exact_value):
+                continue
+
+            field_name = str(values.get("_field", ""))
+            if field_name not in RAW_METER_FIELDS:
+                continue
+
+            key = (factory_id_value, slave_id_value)
+            meter_item = meter_series.setdefault(key, {
+                "factory_id": factory_id_value,
+                "slave_id": slave_id_value,
+                "meter_name": meter_names.get(key, f"Meter {slave_id_value}"),
+                "readings": {name: [] for name in selected_fields},
+            })
+            timestamp = record.get_time()
+            meter_item["readings"][field_name].append({
+                "timestamp": timestamp.astimezone(ANALYTICS_TIMEZONE).isoformat() if timestamp else None,
+                "value": exact_value,
+                "unit": RAW_METER_FIELDS[field_name],
+            })
+
+    meters = sorted(
+        meter_series.values(),
+        key=lambda item: (item["factory_id"], item["slave_id"]),
+    )
+    for meter in meters:
+        for field_points in meter["readings"].values():
+            field_points.sort(key=lambda point: point["timestamp"] or "")
+
+    return {
+        "period_days": days,
+        "timezone": str(ANALYTICS_TIMEZONE),
+        "factories": factory_ids,
+        "parameters": selected_fields,
+        "meters": meters,
+        "count": sum(
+            len(points)
+            for meter in meters
+            for points in meter["readings"].values()
+        ),
+    }
+
+
 @app.get("/api/v1/analytics/energy")
 def customer_energy_analytics(
     days: int = 7,
