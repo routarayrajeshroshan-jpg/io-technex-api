@@ -1628,6 +1628,7 @@ def _query_factory_energy(factory_ids: list[str], days: int) -> dict[str, Any]:
         f'r["factory_id"] == "{_flux_escape(fid)}"' for fid in factory_ids
     )
     flux = f'''
+import "timezone"
 option location = timezone.location(name: "Asia/Kolkata")
 from(bucket: "{_flux_escape(INFLUXDB_BUCKET)}")
   |> range(start: -{days + 2}d)
