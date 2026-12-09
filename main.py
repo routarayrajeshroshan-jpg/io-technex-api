@@ -6,6 +6,9 @@ from functools import lru_cache
 from typing import Any
 from uuid import UUID
 import math
+from zoneinfo import ZoneInfo
+
+from influxdb_client import InfluxDBClient
 
 import jwt
 from jwt import PyJWKClient
@@ -1593,3 +1596,146 @@ def acknowledge_alarm(
     except Exception as error:
         print(f"Acknowledge alarm error: {error}")
         raise HTTPException(status_code=503, detail="Unable to acknowledge alarm")
+
+
+# --------------------------------------------------
+# INFLUXDB CONFIGURATION (InfluxDB Cloud 2.x)
+# --------------------------------------------------
+INFLUXDB_URL = os.getenv("INFLUXDB_URL", "").strip()
+INFLUXDB_TOKEN = os.getenv("INFLUXDB_TOKEN", "").strip()
+INFLUXDB_ORG = os.getenv("INFLUXDB_ORG", "").strip()
+INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "").strip()
+INFLUXDB_MEASUREMENT = os.getenv("INFLUXDB_MEASUREMENT", "pm800_telemetry").strip()
+ANALYTICS_TIMEZONE = ZoneInfo(os.getenv("ANALYTICS_TIMEZONE", "Asia/Kolkata"))
+
+
+@lru_cache(maxsize=1)
+def get_influx_client() -> InfluxDBClient:
+    if not all([INFLUXDB_URL, INFLUXDB_TOKEN, INFLUXDB_ORG, INFLUXDB_BUCKET]):
+        raise HTTPException(status_code=503, detail="InfluxDB is not configured in Render.")
+    return InfluxDBClient(url=INFLUXDB_URL, token=INFLUXDB_TOKEN, org=INFLUXDB_ORG, timeout=30000)
+
+
+def _flux_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _query_factory_energy(factory_ids: list[str], days: int) -> dict[str, Any]:
+    if not factory_ids:
+        return {"period_days": days, "timezone": "Asia/Kolkata", "unit": "kWh",
+                "factories": [], "meters": [], "daily_totals": [], "total_kwh": 0}
+    factory_filter = " or ".join(
+        f'r["factory_id"] == "{_flux_escape(fid)}"' for fid in factory_ids
+    )
+    flux = f'''
+option location = timezone.location(name: "Asia/Kolkata")
+from(bucket: "{_flux_escape(INFLUXDB_BUCKET)}")
+  |> range(start: -{days + 2}d)
+  |> filter(fn: (r) => r["_measurement"] == "{_flux_escape(INFLUXDB_MEASUREMENT)}")
+  |> filter(fn: (r) => r["_field"] == "energy_combined")
+  |> filter(fn: (r) => {factory_filter})
+  |> group(columns: ["factory_id", "slave_id"])
+  |> aggregateWindow(every: 1d, fn: last, createEmpty: false, timeSrc: "_start")
+  |> keep(columns: ["_time", "_value", "factory_id", "slave_id"])
+  |> sort(columns: ["_time"])
+'''
+    try:
+        tables = get_influx_client().query_api().query(flux, org=INFLUXDB_ORG)
+    except HTTPException:
+        raise
+    except Exception as error:
+        print(f"InfluxDB analytics query failed: {type(error).__name__}: {error}")
+        raise HTTPException(status_code=503, detail="Unable to query InfluxDB analytics")
+
+    readings: dict[tuple[str, str], list[tuple[Any, float]]] = {}
+    for table in tables:
+        for record in table.records:
+            key = (str(record.values.get("factory_id", "")),
+                   str(record.values.get("slave_id", "")))
+            try:
+                value = float(record.get_value())
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                readings.setdefault(key, []).append((record.get_time(), value))
+
+    today = datetime.now(ANALYTICS_TIMEZONE).date()
+    first_day = today - timedelta(days=days - 1)
+    totals: dict[str, float] = {}
+    meter_results = []
+
+    for (factory_id, slave_id), points in readings.items():
+        points.sort(key=lambda p: p[0])
+        daily = []
+        previous_value = None
+        for timestamp, cumulative in points:
+            local_date = timestamp.astimezone(ANALYTICS_TIMEZONE).date()
+            if previous_value is not None and first_day <= local_date <= today:
+                delta = cumulative - previous_value
+                if delta >= 0:
+                    date_key = local_date.isoformat()
+                    daily.append({"date": date_key, "consumption_kwh": round(delta, 3)})
+                    totals[date_key] = totals.get(date_key, 0.0) + delta
+            previous_value = cumulative
+        meter_results.append({
+            "factory_id": factory_id,
+            "slave_id": int(slave_id) if slave_id.isdigit() else slave_id,
+            "daily": daily,
+            "total_kwh": round(sum(x["consumption_kwh"] for x in daily), 3),
+        })
+
+    daily_totals = []
+    for offset in range(days):
+        date_key = (first_day + timedelta(days=offset)).isoformat()
+        daily_totals.append({"date": date_key, "consumption_kwh": round(totals.get(date_key, 0.0), 3)})
+
+    return {
+        "period_days": days, "timezone": "Asia/Kolkata", "unit": "kWh",
+        "factories": factory_ids, "meters": meter_results,
+        "daily_totals": daily_totals,
+        "total_kwh": round(sum(x["consumption_kwh"] for x in daily_totals), 3),
+    }
+
+
+@app.get("/api/v1/analytics/energy")
+def customer_energy_analytics(
+    days: int = 7,
+    claims: dict[str, Any] = Depends(require_customer),
+) -> dict[str, Any]:
+    if days not in {7, 30, 90}:
+        raise HTTPException(status_code=400, detail="days must be 7, 30, or 90")
+    user_id = claims.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="User ID missing from login token")
+    return _query_factory_energy(get_assigned_factories(str(user_id)), days)
+
+
+@app.get("/api/v1/analytics/meter/{slave_id}")
+def customer_meter_energy_analytics(
+    slave_id: int,
+    days: int = 7,
+    claims: dict[str, Any] = Depends(require_customer),
+) -> dict[str, Any]:
+    if days not in {7, 30, 90}:
+        raise HTTPException(status_code=400, detail="days must be 7, 30, or 90")
+    user_id = claims.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="User ID missing from login token")
+    factory_ids = get_assigned_factories(str(user_id))
+    meter_map = get_factory_meter_map(factory_ids)
+    matching = [fid for fid, ids in meter_map.items() if slave_id in ids]
+    if not matching:
+        raise HTTPException(status_code=404, detail="Meter is not registered to your factories")
+    result = _query_factory_energy(matching, days)
+    selected = [m for m in result["meters"] if str(m["slave_id"]) == str(slave_id)]
+    return {
+        "period_days": days, "timezone": result["timezone"], "unit": "kWh",
+        "slave_id": slave_id, "meters": selected,
+        "daily_totals": [
+            {"date": day["date"], "consumption_kwh": round(sum(
+                p["consumption_kwh"] for meter in selected for p in meter["daily"]
+                if p["date"] == day["date"]
+            ), 3)}
+            for day in result["daily_totals"]
+        ],
+    }
