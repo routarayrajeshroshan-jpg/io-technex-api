@@ -1783,7 +1783,7 @@ def customer_exact_meter_readings(
     )
     meter_filter = ""
     if slave_id is not None:
-        meter_filter = f'  |> filter(fn: (r) => r["slave_id"] == "{slave_id}")\\n'
+        meter_filter = f'  |> filter(fn: (r) => r["slave_id"] == "{slave_id}")\n'
 
     flux = f"""
 from(bucket: "{_flux_escape(INFLUXDB_BUCKET)}")
