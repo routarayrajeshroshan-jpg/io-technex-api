@@ -1226,45 +1226,85 @@ def receive_telemetry(
 def get_telemetry(
     claims: dict[str, Any] = Depends(require_customer),
 ) -> dict[str, Any]:
+    """Return every registered meter for the customer's assigned factories.
+
+    A meter is included even before its first telemetry packet arrives.
+    """
     user_id = claims.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="User ID missing from login token")
 
-    factory_ids = get_assigned_factories(user_id)
+    factory_ids = get_assigned_factories(str(user_id))
     if not factory_ids:
-        return {
-            "data_source": "SIMULATED",
-            "count": 0,
-            "factories": [],
-            "meters": [],
-        }
+        return {"data_source": "NODE_RED", "count": 0, "factories": [], "meters": []}
 
-    factory_meter_map = get_factory_meter_map(factory_ids)
+    try:
+        registered_result = (
+            supabase.table("factory_meters")
+            .select("factory_id, slave_id, meter_name")
+            .in_("factory_id", factory_ids)
+            .order("slave_id")
+            .execute()
+        )
+        registered = registered_result.data or []
+
+        factory_result = (
+            supabase.table("factories")
+            .select("id, name, location")
+            .in_("id", factory_ids)
+            .execute()
+        )
+        factories_by_id = {
+            str(row["id"]): row for row in (factory_result.data or [])
+        }
+    except Exception as error:
+        print(f"Customer meter registry lookup failed: {error}")
+        raise HTTPException(status_code=503, detail="Unable to retrieve registered meters")
 
     with storage_lock:
-        stored_readings = list(latest_meters.values())
+        readings_by_key = dict(latest_meters)
 
-    # Match on BOTH factory_id and slave_id. Never filter by slave ID alone.
-    filtered_meters = [
-        reading
-        for reading in stored_readings
-        if reading.get("factory_id") in factory_ids
-        and int(reading.get("slave_id", 0)) in factory_meter_map.get(
-            str(reading.get("factory_id")), set()
-        )
-    ]
+    now = datetime.now(timezone.utc)
+    output: list[dict[str, Any]] = []
+    for row in registered:
+        factory_id = str(row["factory_id"])
+        slave_id = int(row["slave_id"])
+        factory = factories_by_id.get(factory_id, {})
+        reading = readings_by_key.get((factory_id, slave_id), {})
+        last_seen = reading.get("last_seen")
 
-    data_source = (
-        filtered_meters[0].get("data_source", "NODE_RED")
-        if filtered_meters
-        else "SIMULATED"
+        try:
+            seen_at = datetime.fromisoformat(str(last_seen).replace("Z", "+00:00"))
+            is_online = (now - seen_at).total_seconds() <= METER_OFFLINE_SECONDS
+        except (TypeError, ValueError):
+            is_online = False
+
+        # Registry details are always returned; live readings are added when present.
+        item = {
+            "factory_id": factory_id,
+            "factory_name": factory.get("name") or "Unassigned factory",
+            "factory_location": factory.get("location") or "",
+            "slave_id": slave_id,
+            "meter_name": row.get("meter_name") or f"Meter {slave_id}",
+            "status": "online" if is_online else "offline",
+            "last_seen": last_seen,
+            "data_source": reading.get("data_source"),
+        }
+        for key, value in reading.items():
+            if key not in {"factory_id", "slave_id", "meter_name", "last_seen", "data_source"}:
+                item[key] = value
+        output.append(item)
+
+    any_live_data = any(meter.get("last_seen") for meter in output)
+    data_source = next(
+        (meter.get("data_source") for meter in output if meter.get("data_source")),
+        "NODE_RED" if any_live_data else "NO TELEMETRY YET",
     )
-
     return {
         "data_source": data_source,
-        "count": len(filtered_meters),
+        "count": len(output),
         "factories": factory_ids,
-        "meters": filtered_meters,
+        "meters": output,
     }
 
 # --------------------------------------------------
